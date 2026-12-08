@@ -34,6 +34,18 @@
 //	              An unvouched endpoint that REJECTS the header
 //	              (NotImplemented; Alibaba Cloud OSS) is served with a
 //	              read-before-write emulation instead.
+//	retry_quota   retry-token capacity (default 5000). An empty quota
+//	              waits for a successful attempt to return a token
+//	              instead of failing the operation.
+//	retry_cost    tokens charged per retry (default 5).
+//	retry_attempts max attempts per call. Default is AWS_MAX_ATTEMPTS,
+//	              or 10 when that is unset.
+//	send_rate     initial HTTP requests per second (default 32).
+//	send_ceiling  fastest send rate (default 500). Every HTTP 503
+//	              (B2 SlowDown and ServiceUnavailable) is a throttle:
+//	              a window with 2% or more 503s halves the rate, and a
+//	              clean window raises it by a quarter, up to the ceiling.
+//	send_floor    slowest send rate (default 4).
 //
 // Authentication is delegated to the AWS SDK v2 default credential
 // chain (env vars, IRSA, IAM role, profile, SSO). Inline credentials in
@@ -127,6 +139,9 @@ type Plugin struct {
 	// vouched endpoint gets an error instead; see Put.
 	noCondPut  atomic.Bool
 	noCondCopy atomic.Bool
+
+	// stopTraffic ends the request-rate logger started in Open.
+	stopTraffic func()
 }
 
 // Name implements storage.StoragePlugin.
@@ -312,11 +327,18 @@ func (p *Plugin) Open(ctx context.Context, cfg storage.StorageConfig) error {
 			q.Get("checksum"))
 	}
 
+	limits, err := retryLimitsFromQuery(q)
+	if err != nil {
+		return err
+	}
+	meter := newTrafficMeter(limits)
+	awsCfg.HTTPClient = &meteringClient{inner: awsCfg.HTTPClient, meter: meter}
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		if endpoint != "" {
 			o.BaseEndpoint = aws.String(endpoint)
 		}
 		o.UsePathStyle = usePathStyle
+		o.Retryer = newRetryer(limits)
 	})
 
 	// Air-gap gate. `airgapped: strict` promises every outbound path is
@@ -342,6 +364,9 @@ func (p *Plugin) Open(ctx context.Context, cfg storage.StorageConfig) error {
 	p.region = awsCfg.Region
 	p.conditionalPut = conditionalPut
 	p.vouched = q.Get("conditional_put") == "native"
+	trafficCtx, stopTraffic := context.WithCancel(context.Background())
+	meter.start(trafficCtx)
+	p.stopTraffic = stopTraffic
 	return nil
 }
 
@@ -363,9 +388,13 @@ func parseS3URL(u *url.URL) (bucket, prefix string, err error) {
 	return bucket, prefix, nil
 }
 
-// Close implements storage.StoragePlugin. The S3 client has no
-// long-lived resources to release, so this is a no-op.
-func (p *Plugin) Close() error { return nil }
+// Close implements storage.StoragePlugin. Stops the request-rate logger.
+func (p *Plugin) Close() error {
+	if p.stopTraffic != nil {
+		p.stopTraffic()
+	}
+	return nil
+}
 
 // fullKey prepends the configured prefix to key.
 func (p *Plugin) fullKey(key string) string {
