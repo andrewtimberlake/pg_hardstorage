@@ -12,19 +12,21 @@ import (
 )
 
 const (
-	defaultSendRate     = 32
-	defaultSendCeiling  = 500
-	defaultSendFloor    = 4
-	sendRateInterval    = 5 * time.Second
-	throttleFractionCut = 0.02
+	defaultSendRate    = 32
+	defaultSendCeiling = 500
+	defaultSendFloor   = 20
+	sendRateInterval   = 5 * time.Second
+	throttleHoldBelow  = 0.05
+	throttleEaseBelow  = 0.15
 )
 
 // pacer caps how many HTTP requests leave per second. B2 answers both
 // account rate limits (SlowDown) and a busy vault (ServiceUnavailable)
 // with HTTP 503, and the response body can be read only once, so every
-// 503 is treated as a throttle. A window in which at least 2% of
-// responses are 503s halves the target rate. A window with none raises
-// it by a quarter, up to the ceiling.
+// 503 is treated as a throttle. A clean window raises the target by
+// 10%. Below 5% 503s the rate holds, because B2 expects those to be
+// retried. A higher share eases the rate down, and 15% or more cuts it
+// by 30%. The ceiling is the account request limit.
 type pacer struct {
 	mu      sync.Mutex
 	rate    float64
@@ -84,10 +86,15 @@ func (p *pacer) adjust(throttled, requests uint64) {
 	if requests == 0 {
 		return
 	}
-	if float64(throttled)/float64(requests) >= throttleFractionCut {
-		p.rate = math.Max(p.floor, p.rate*0.5)
-	} else if throttled == 0 {
-		p.rate = math.Min(p.ceiling, p.rate*1.25)
+	frac := float64(throttled) / float64(requests)
+	switch {
+	case frac == 0:
+		p.rate = math.Min(p.ceiling, p.rate*1.1)
+	case frac < throttleHoldBelow:
+	case frac < throttleEaseBelow:
+		p.rate = math.Max(p.floor, p.rate*0.9)
+	default:
+		p.rate = math.Max(p.floor, p.rate*0.7)
 	}
 	if p.tokens > p.rate {
 		p.tokens = p.rate

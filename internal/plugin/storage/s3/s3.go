@@ -42,10 +42,11 @@
 //	              or 10 when that is unset.
 //	send_rate     initial HTTP requests per second (default 32).
 //	send_ceiling  fastest send rate (default 500). Every HTTP 503
-//	              (B2 SlowDown and ServiceUnavailable) is a throttle:
-//	              a window with 2% or more 503s halves the rate, and a
-//	              clean window raises it by a quarter, up to the ceiling.
-//	send_floor    slowest send rate (default 4).
+//	              (B2 SlowDown and ServiceUnavailable) is a throttle.
+//	              A clean window raises the rate by 10%. Below 5% 503s
+//	              the rate holds. Above that it eases down, and at 15%
+//	              or more it drops by 30%, no lower than send_floor.
+//	send_floor    slowest send rate (default 20).
 //
 // Authentication is delegated to the AWS SDK v2 default credential
 // chain (env vars, IRSA, IAM role, profile, SSO). Inline credentials in
